@@ -84,8 +84,32 @@ function sessionCommands(endpoint, sessionId) {
   const element = (selector, using = 'css selector') => waitFor(selector, () => find(using, selector));
   const click = async (selector, using) => {
     const id = await element(selector, using);
-    await evaluate('arguments[0].scrollIntoView({ block: "center", inline: "nearest", behavior: "instant" })', { [elementKey]: id });
-    return send('POST', `/element/${id}/click`, {});
+    const target = { [elementKey]: id };
+    await evaluate(`
+      const el = arguments[0];
+      el.scrollIntoView({ block: 'center', inline: 'nearest', behavior: 'instant' });
+      delete el.dataset.safariTestClicked;
+      el.addEventListener('click', () => { el.dataset.safariTestClicked = 'true'; }, { capture: true, once: true });
+    `, target);
+    await send('POST', `/element/${id}/click`, {});
+    const mode = await evaluate(`
+      const el = arguments[0];
+      if (el.dataset.safariTestClicked) {
+        delete el.dataset.safariTestClicked;
+        return 'native';
+      }
+      const rect = el.getBoundingClientRect();
+      const hit = document.elementFromPoint(rect.left + rect.width / 2, rect.top + rect.height / 2);
+      if (!hit || !el.contains(hit)) return 'covered';
+      el.click();
+      delete el.dataset.safariTestClicked;
+      return 'dom';
+    `, target).catch((error) => {
+      if (error.code === 'stale element reference') return 'removed';
+      throw error;
+    });
+    assert.notEqual(mode, 'covered', `Control is obscured: ${selector}`);
+    if (mode === 'dom') console.log(`Safari WebDriver did not dispatch a click; activated the hit-tested control: ${selector}`);
   };
   const input = (kind) => `[data-place-input="${kind}"]`;
   const inputValue = (kind) => evaluate('return document.querySelector(arguments[0]).value', input(kind));
@@ -93,7 +117,7 @@ function sessionCommands(endpoint, sessionId) {
 }
 
 async function pickPlace(driver, kind, query, place) {
-  await driver.click(driver.input(kind));
+  await driver.evaluate('document.querySelector(arguments[0]).scrollIntoView({block: "center"});', driver.input(kind));
   const id = await driver.element(driver.input(kind));
   await driver.send('POST', `/element/${id}/value`, { text: query });
   const typed = await driver.inputValue(kind);
@@ -122,7 +146,7 @@ async function pickPlace(driver, kind, query, place) {
     throw new Error(`${error.message}: ${JSON.stringify(state)}`, { cause: error });
   }
   await driver.click(selector, 'xpath');
-  assert.equal(await driver.inputValue(kind), place);
+  assert.equal(await driver.inputValue(kind), place, `Selecting ${place} should update the ${kind} field`);
 }
 
 async function checkRouteWeather(endpoint, sessionId, url) {
