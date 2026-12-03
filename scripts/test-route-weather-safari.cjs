@@ -153,11 +153,11 @@ async function choosePort() {
   });
 }
 
-function selectSimulators(simctlOutput) {
+function selectSimulators(simctlOutput, targets = devices) {
   const runtimes = Object.entries(simctlOutput.devices)
     .filter(([runtime]) => runtime.includes('.iOS-'))
     .sort(([a], [b]) => b.localeCompare(a, 'en', { numeric: true }));
-  return devices.map((target) => {
+  return targets.map((target) => {
     for (const [runtime, simulators] of runtimes) {
       const simulator = simulators.find((entry) => entry.isAvailable && (entry.deviceTypeIdentifier === target.type || entry.name === target.name));
       if (simulator) return { ...simulator, runtime };
@@ -166,15 +166,18 @@ function selectSimulators(simctlOutput) {
   });
 }
 
-async function runSimulator(endpoint, simulator, url, outputDir) {
+async function runSimulator(endpoint, simulator, simulatorApp, url, outputDir) {
   let startedSimulator = false;
   let session;
 
   try {
     console.log(`Preparing ${simulator.name}, ${simulator.runtime}`);
     startedSimulator = simulator.state === 'Shutdown';
+    await exec('/usr/bin/open', ['-a', simulatorApp, '--args', '-CurrentDeviceUDID', simulator.udid], { timeout: 30000 });
     await simctl(['bootstatus', simulator.udid, '-b'], 300000);
     console.log(`Booted ${simulator.name}`);
+    await simctl(['launch', simulator.udid, 'com.apple.mobilesafari'], 90000);
+    console.log(`Opened Mobile Safari on ${simulator.name}`);
 
     session = await request(endpoint, 'POST', '/session', { capabilities: { firstMatch: [{}], alwaysMatch: {
       browserName: 'safari',
@@ -216,6 +219,11 @@ async function runSimulator(endpoint, simulator, url, outputDir) {
 
 async function main() {
   if (process.platform !== 'darwin') throw new Error('Apple Safari Simulator requires macOS with Xcode.');
+  const deviceName = process.argv[2];
+  const targets = deviceName ? devices.filter(({ name }) => name === deviceName) : devices;
+  if (!targets.length) throw new Error(`Unknown test simulator: ${deviceName}`);
+  const { stdout: developerPath } = await exec('/usr/bin/xcode-select', ['--print-path'], { timeout: 10000 });
+  const simulatorApp = path.join(developerPath.trim(), 'Applications', 'Simulator.app');
   const port = await choosePort();
   const endpoint = `http://localhost:${port}`;
   const driver = spawn('/usr/bin/safaridriver', ['-p', String(port)], { stdio: ['ignore', 'inherit', 'inherit'] });
@@ -241,10 +249,10 @@ async function main() {
     console.log('Safari WebDriver is responding');
     console.log('Discovering available iPhone and iPad simulators');
     const stdout = await simctl(['list', 'devices', 'available', '-j'], 180000);
-    const simulators = selectSimulators(JSON.parse(stdout));
+    const simulators = selectSimulators(JSON.parse(stdout), targets);
     const url = new URL('/route-planner/?site_lang=ru', process.env.MOTOLIFE_TEST_URL || 'https://motolife.ge').href;
     const outputDir = path.resolve(__dirname, '../outputs/route-weather-safari', new Date().toISOString().replace(/[:.]/g, '-'));
-    for (const simulator of simulators) await runSimulator(endpoint, simulator, url, outputDir);
+    for (const simulator of simulators) await runSimulator(endpoint, simulator, simulatorApp, url, outputDir);
   } finally {
     driver.kill();
   }

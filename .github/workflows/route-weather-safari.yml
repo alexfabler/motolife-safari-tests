@@ -15,14 +15,19 @@ permissions:
   contents: read
 
 concurrency:
-  group: route-weather-safari-${{ inputs.runner }}
+  group: route-weather-safari-${{ inputs.runner }}-devices
   cancel-in-progress: false
 
 jobs:
   safari-simulator:
+    name: Safari · ${{ matrix.device }}
     if: ${{ github.event.repository.visibility == 'public' }}
     runs-on: ${{ inputs.runner == 'macos-15-intel' && 'macos-15-intel' || 'macos-15' }}
-    timeout-minutes: 20
+    timeout-minutes: 15
+    strategy:
+      fail-fast: false
+      matrix:
+        device: ['iPhone 16', 'iPad (A16)']
     steps:
       - uses: actions/checkout@v6
         with:
@@ -33,5 +38,7 @@ jobs:
           xcodebuild -version
       - name: Enable Safari WebDriver
         run: sudo /usr/bin/safaridriver --enable
-      - name: Test Safari on iPhone 16 and iPad (A16)
-        run: node scripts/test-route-weather-safari.cjs
+      - name: Test route weather in Safari
+        env:
+          TEST_DEVICE: ${{ matrix.device }}
+        run: node scripts/test-route-weather-safari.cjs "$TEST_DEVICE"
