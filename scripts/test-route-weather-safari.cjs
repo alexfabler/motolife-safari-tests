@@ -36,6 +36,7 @@ async function waitFor(description, probe, timeout = 12000) {
 
 async function request(endpoint, method, pathname, body, timeout = 10000) {
   const payload = body === undefined ? undefined : JSON.stringify(body);
+  const operation = pathname.replace(/^\/session\/[^/]+/, '/session/{id}').replace(/\/element\/[^/]+/, '/element/{id}');
   const { statusCode, data } = await new Promise((resolve, reject) => {
     const headers = payload === undefined ? {} : {
       'content-type': 'application/json; charset=utf-8',
@@ -53,19 +54,23 @@ async function request(endpoint, method, pathname, body, timeout = 10000) {
     });
     command.on('error', reject);
     command.end(payload);
+  }).catch((error) => {
+    throw new Error(`WebDriver ${method} ${operation}: ${error.message}`, { cause: error });
   });
-  let value;
+  let result;
   try {
-    ({ value } = JSON.parse(data));
+    result = JSON.parse(data);
   } catch (error) {
     throw new Error(`WebDriver returned invalid JSON for ${method} ${pathname} (HTTP ${statusCode})`, { cause: error });
   }
   if (statusCode >= 400) {
-    const error = new Error(value?.message || `WebDriver HTTP ${statusCode}`);
-    error.code = value?.error;
+    const detail = result.value || result;
+    const error = new Error(detail?.message || `WebDriver ${method} ${operation} returned HTTP ${statusCode}`);
+    error.code = detail?.error;
+    error.statusCode = statusCode;
     throw error;
   }
-  return value;
+  return result.value;
 }
 
 function sessionCommands(endpoint, sessionId) {
@@ -91,7 +96,9 @@ function sessionCommands(endpoint, sessionId) {
       delete el.dataset.safariTestClicked;
       el.addEventListener('click', () => { el.dataset.safariTestClicked = 'true'; }, { capture: true, once: true });
     `, target);
-    await send('POST', `/element/${id}/click`, {});
+    await send('POST', `/element/${id}/click`, {}).catch((error) => {
+      if (error.statusCode !== 400 || error.code) throw error;
+    });
     const mode = await evaluate(`
       const el = arguments[0];
       if (el.dataset.safariTestClicked) {
@@ -173,8 +180,7 @@ async function checkRouteWeather(endpoint, sessionId, url) {
 
   await driver.click('[data-route-jump]');
   await driver.click('.route-planner-marker[aria-label*="· Хуло ·"]');
-  await driver.element('.leaflet-popup-content');
-  const weather = await driver.evaluate('return document.querySelector(".leaflet-popup-content").textContent');
+  const weather = await waitFor('the weather popup content', () => driver.evaluate('return document.querySelector(".leaflet-popup-content")?.textContent'));
   assert.match(weather, /Хуло.*\d+\s*°C/);
   await driver.click('.leaflet-popup-close-button');
   await waitFor('the weather popup to close', () => driver.evaluate('return !document.querySelector(".leaflet-popup-close-button")'));
