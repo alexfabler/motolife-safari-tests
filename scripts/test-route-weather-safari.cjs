@@ -67,13 +67,12 @@ async function request(endpoint, method, pathname, body, timeout = 10000) {
     const detail = result.value || result;
     const error = new Error(detail?.message || `WebDriver ${method} ${operation} returned HTTP ${statusCode}`);
     error.code = detail?.error;
-    error.statusCode = statusCode;
     throw error;
   }
   return result.value;
 }
 
-function sessionCommands(endpoint, sessionId) {
+function sessionCommands(endpoint, sessionId, usePageInteractions) {
   const base = `/session/${encodeURIComponent(sessionId)}`;
   const send = (method, pathname, body, timeout) => request(endpoint, method, base + pathname, body, timeout);
   const evaluate = (script, ...args) => send('POST', '/execute/sync', { script, args });
@@ -90,52 +89,40 @@ function sessionCommands(endpoint, sessionId) {
   const click = async (selector, using) => {
     const id = await element(selector, using);
     const target = { [elementKey]: id };
-    await evaluate(`
+    const canClick = await evaluate(`
       const el = arguments[0];
       el.scrollIntoView({ block: 'center', inline: 'nearest', behavior: 'instant' });
-      delete el.dataset.safariTestClicked;
-      el.addEventListener('click', () => { el.dataset.safariTestClicked = 'true'; }, { capture: true, once: true });
-    `, target);
-    await send('POST', `/element/${id}/click`, {}).catch((error) => {
-      if (error.statusCode !== 400 || error.code) throw error;
-    });
-    const mode = await evaluate(`
-      const el = arguments[0];
-      if (el.dataset.safariTestClicked) {
-        delete el.dataset.safariTestClicked;
-        return 'native';
-      }
       const rect = el.getBoundingClientRect();
       const hit = document.elementFromPoint(rect.left + rect.width / 2, rect.top + rect.height / 2);
-      if (!hit || !el.contains(hit)) return 'covered';
-      el.click();
-      delete el.dataset.safariTestClicked;
-      return 'dom';
-    `, target).catch((error) => {
-      if (error.code === 'stale element reference') return 'removed';
-      throw error;
-    });
-    assert.notEqual(mode, 'covered', `Control is obscured: ${selector}`);
-    if (mode === 'dom') console.log(`Safari WebDriver did not dispatch a click; activated the hit-tested control: ${selector}`);
+      if (!hit || !el.contains(hit)) return false;
+      if (arguments[1]) el.click();
+      return true;
+    `, target, usePageInteractions);
+    assert.ok(canClick, `Control is obscured: ${selector}`);
+    if (!usePageInteractions) await send('POST', `/element/${id}/click`, {});
   };
   const input = (kind) => `[data-place-input="${kind}"]`;
   const inputValue = (kind) => evaluate('return document.querySelector(arguments[0]).value', input(kind));
-  return { send, evaluate, element, click, input, inputValue };
+  const enterText = async (kind, text) => {
+    const selector = input(kind);
+    if (usePageInteractions) {
+      await evaluate(`
+        const input = document.querySelector(arguments[0]);
+        input.scrollIntoView({ block: 'center' });
+        input.value = arguments[1];
+        input.dispatchEvent(new Event('input', { bubbles: true }));
+      `, selector, text);
+    } else {
+      const id = await element(selector);
+      await send('POST', `/element/${id}/value`, { text });
+    }
+    assert.equal(await inputValue(kind), text, `Entering text should update the ${kind} field`);
+  };
+  return { send, evaluate, element, click, input, inputValue, enterText };
 }
 
 async function pickPlace(driver, kind, query, place) {
-  await driver.evaluate('document.querySelector(arguments[0]).scrollIntoView({block: "center"});', driver.input(kind));
-  const id = await driver.element(driver.input(kind));
-  await driver.send('POST', `/element/${id}/value`, { text: query });
-  const typed = await driver.inputValue(kind);
-  if (typed !== query) {
-    console.log(`${kind}: Safari WebDriver typed ${JSON.stringify(typed)} instead of ${JSON.stringify(query)}; setting the text through the page`);
-    await driver.evaluate(
-      'const input = document.querySelector(arguments[0]); input.value = arguments[1]; input.dispatchEvent(new Event("input", { bubbles: true }));',
-      driver.input(kind),
-      query,
-    );
-  }
+  await driver.enterText(kind, query);
   const results = `[data-place-results="${kind}"]`;
   const selector = `//*[@data-place-results='${kind}']/button[normalize-space(.)='${place}']`;
   try {
@@ -156,8 +143,8 @@ async function pickPlace(driver, kind, query, place) {
   assert.equal(await driver.inputValue(kind), place, `Selecting ${place} should update the ${kind} field`);
 }
 
-async function checkRouteWeather(endpoint, sessionId, url) {
-  const driver = sessionCommands(endpoint, sessionId);
+async function checkRouteWeather(endpoint, sessionId, url, { usePageInteractions = false } = {}) {
+  const driver = sessionCommands(endpoint, sessionId, usePageInteractions);
   await driver.send('POST', '/timeouts', { implicit: 0, pageLoad: 45000, script: 10000 });
   await driver.send('POST', '/url', { url }, 50000);
   await driver.element('[data-route-planner-map] .route-map-toolbox');
@@ -249,7 +236,8 @@ async function runSimulator(endpoint, simulator, simulatorApp, url, outputDir) {
     assert.equal(session.capabilities['safari:deviceUDID']?.toUpperCase(), simulator.udid.toUpperCase());
     console.log(`Connected to Safari ${session.capabilities.browserVersion} on ${simulator.name}`);
 
-    await checkRouteWeather(endpoint, session.sessionId, url);
+    console.log('Checking page interactions and hit targets. Native keyboard and touch gestures are outside this smoke test.');
+    await checkRouteWeather(endpoint, session.sessionId, url, { usePageInteractions: true });
     console.log(`PASS Safari ${session.capabilities.browserVersion}, ${simulator.name}, ${simulator.runtime}`);
   } catch (error) {
     console.error(`FAIL ${simulator.name} — ${error.message}`);
