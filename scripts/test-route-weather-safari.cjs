@@ -266,7 +266,9 @@ async function runSimulator(endpoint, simulator, simulatorApp, url, outputDir) {
 
 async function checkIphoneGestures(endpoint, sessionId, url) {
   const driver = sessionCommands(endpoint, sessionId, true);
-  await driver.send('POST', '/url', { url }, 65000);
+  const currentUrl = await driver.evaluate('return window.location.href');
+  assert.equal(new URL(currentUrl).origin, new URL(url).origin, 'Safari must open the route weather site');
+  assert.match(new URL(currentUrl).pathname, /^\/route-planner\/?$/, 'The route planner must be loaded');
   await driver.element('[data-route-planner-map] .route-map-toolbox');
   const webContext = await driver.send('GET', '/context');
   assert.match(webContext, /^WEBVIEW/, 'Safari page context is required');
@@ -393,9 +395,9 @@ async function runAppiumGestures(appiumBinary, wdaApp) {
     console.log(`Starting Safari via Appium XCUITest on ${simulator.name}, ${simulator.runtime}`);
     const url = new URL('/route-planner/?site_lang=ru', process.env.MOTOLIFE_TEST_URL || 'https://motolife.ge').href;
     session = await request(endpoint, 'POST', '/session', { capabilities: { alwaysMatch: {
-      browserName: 'Safari',
       platformName: 'iOS',
       'appium:automationName': 'XCUITest',
+      'appium:bundleId': 'com.apple.mobilesafari',
       'appium:udid': simulator.udid,
       'appium:deviceName': simulator.name,
       'appium:isHeadless': true,
@@ -404,10 +406,19 @@ async function runAppiumGestures(appiumBinary, wdaApp) {
       'appium:prebuiltWDAPath': wdaApp,
       'appium:wdaLaunchTimeout': 90000,
       'appium:wdaStartupRetries': 1,
+      'appium:webviewConnectTimeout': 30000,
     } } }, 510000);
-    assert.equal(session.capabilities.browserName.toLowerCase(), 'safari');
     const udid = session.capabilities.udid ?? session.capabilities['appium:udid'];
     if (udid) assert.equal(udid.toUpperCase(), simulator.udid.toUpperCase());
+    const commands = sessionCommands(endpoint, session.sessionId, true);
+    const app = await commands.evaluate('mobile: activeAppInfo');
+    assert.equal(app.bundleId, 'com.apple.mobilesafari', 'The native session must target Mobile Safari');
+    await simctl(['openurl', simulator.udid, url], 45000);
+    const context = await waitFor('the open Safari page to become inspectable', async () => {
+      const contexts = await commands.send('GET', '/contexts', undefined, 40000);
+      return contexts.find((entry) => /^WEBVIEW/.test(entry));
+    }, 65000);
+    await commands.send('POST', '/context', { name: context }, 40000);
     console.log(`Connected to Safari via Appium on ${simulator.name}`);
     await checkIphoneGestures(endpoint, session.sessionId, url);
   } finally {
