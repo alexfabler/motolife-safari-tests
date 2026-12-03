@@ -264,9 +264,160 @@ async function runSimulator(endpoint, simulator, simulatorApp, url, outputDir) {
   }
 }
 
+async function checkIphoneGestures(endpoint, sessionId, url) {
+  const driver = sessionCommands(endpoint, sessionId, true);
+  await driver.send('POST', '/url', { url }, 65000);
+  await driver.element('[data-route-planner-map] .route-map-toolbox');
+  const webContext = await driver.send('GET', '/context');
+  assert.match(webContext, /^WEBVIEW/, 'Safari page context is required');
+
+  async function drag(direction) {
+    const geometry = await driver.evaluate(`
+      const direction = arguments[0];
+      const viewport = window.visualViewport;
+      const bounds = { x: viewport.offsetLeft, y: viewport.offsetTop, width: viewport.width, height: viewport.height };
+      const map = document.querySelector('[data-route-planner-map]');
+      const mapDrag = direction === 'left';
+      let from, to;
+      if (mapDrag) {
+        const rect = map.getBoundingClientRect();
+        const left = Math.max(rect.left, bounds.x);
+        const right = Math.min(rect.right, bounds.x + bounds.width);
+        const top = Math.max(rect.top, bounds.y);
+        const bottom = Math.min(rect.bottom, bounds.y + bounds.height);
+        const y = (top + bottom) / 2;
+        from = [left + (right - left) * .72, y];
+        to = [left + (right - left) * .28, y];
+        if (right - left < 100 || bottom - top < 100 || !map.contains(document.elementFromPoint(...from))) return null;
+      } else {
+        const startRows = direction === 'up' ? [.72, .64, .79] : [.32, .25, .4];
+        for (const row of startRows) {
+          for (const column of [.32, .5, .7]) {
+            const x = bounds.x + bounds.width * column;
+            const y = bounds.y + bounds.height * row;
+            const hit = document.elementFromPoint(x, y);
+            if (!hit || hit.closest('[data-route-planner-map], button, a, input, textarea, select, nav')) continue;
+            from = [x, y];
+            to = [x, y + bounds.height * (direction === 'up' ? -.29 : .29)];
+            break;
+          }
+          if (from) break;
+        }
+        if (!from) return null;
+      }
+      window.__motolifeGestureProbe?.abort();
+      window.__motolifeGestureProbe = new AbortController();
+      window.__motolifeGestureTouch = null;
+      addEventListener('touchstart', event => {
+        if (event.isTrusted) window.__motolifeGestureTouch = { onMap: map.contains(event.target) };
+      }, { capture: true, passive: true, signal: window.__motolifeGestureProbe.signal });
+      return { bounds, from, to };
+    `, direction);
+    assert.ok(geometry, `Could not find a visible starting point for the ${direction} swipe`);
+
+    await driver.send('POST', '/context', { name: 'NATIVE_APP' }, 25000);
+    try {
+      const view = await driver.element('**/XCUIElementTypeWebView', '-ios class chain');
+      const rect = await driver.send('GET', `/element/${view}/rect`);
+      assert.ok(rect.width > 0 && rect.height > 0, 'Safari web view must be visible');
+      const toNative = ([x, y]) => [
+        Math.round(rect.x + (x - geometry.bounds.x) * rect.width / geometry.bounds.width),
+        Math.round(rect.y + (y - geometry.bounds.y) * rect.height / geometry.bounds.height),
+      ];
+      const [fromX, fromY] = toNative(geometry.from);
+      const [toX, toY] = toNative(geometry.to);
+      await driver.send('POST', '/execute/sync', {
+        script: 'mobile: dragFromToWithVelocity',
+        args: [{ pressDuration: 0.05, holdDuration: 0.15, velocity: 650, fromX, fromY, toX, toY }],
+      }, 30000);
+    } finally {
+      await driver.send('POST', '/context', { name: webContext }, 25000);
+    }
+    const touch = await driver.evaluate('return window.__motolifeGestureTouch');
+    assert.equal(touch?.onMap, direction === 'left', `The ${direction} swipe must deliver a trusted touch to its page area`);
+  }
+
+  const scrollY = () => driver.evaluate('return Math.round(window.scrollY)');
+  await driver.evaluate('window.scrollTo({ top: 0, behavior: "instant" });');
+  const initialScroll = await scrollY();
+  await drag('up');
+  const down = await waitFor('the page to scroll down', async () => {
+    const position = await scrollY();
+    return position >= initialScroll + 60 && { position };
+  });
+  console.log(`PASS iPhone swipe up scrolled the page down (${initialScroll} → ${down.position} CSS px)`);
+
+  await drag('down');
+  const up = await waitFor('the page to scroll up', async () => {
+    const position = await scrollY();
+    return position <= down.position - 60 && { position };
+  });
+  console.log(`PASS iPhone swipe down scrolled the page up (${down.position} → ${up.position} CSS px)`);
+
+  await driver.evaluate('document.querySelector("[data-route-planner-map]").scrollIntoView({ block: "center", behavior: "instant" });');
+  const mapX = () => driver.evaluate(`
+    const map = document.querySelector('[data-route-planner-map]');
+    return Math.round(map.querySelector('.leaflet-map-pane').getBoundingClientRect().left - map.getBoundingClientRect().left);
+  `);
+  const initialX = await mapX();
+  await drag('left');
+  const left = await waitFor('the map to pan left', async () => {
+    const position = await mapX();
+    return position <= initialX - 35 && { position };
+  });
+  console.log(`PASS iPhone swipe left panned the map (${initialX} → ${left.position} CSS px)`);
+}
+
+async function runAppiumGestures(appiumBinary) {
+  if (!appiumBinary) throw new Error('The Appium executable is required');
+  const stdout = await simctl(['list', 'devices', 'available', '-j'], 120000);
+  const [simulator] = selectSimulators(JSON.parse(stdout), [{
+    name: 'iPhone 17',
+    type: 'com.apple.CoreSimulator.SimDeviceType.iPhone-17',
+  }]);
+  const port = await choosePort();
+  const endpoint = `http://127.0.0.1:${port}`;
+  const driver = spawn(appiumBinary, ['--address', '127.0.0.1', '--port', String(port), '--log-level', 'info'], {
+    stdio: ['ignore', 'inherit', 'inherit'],
+  });
+  let launchError;
+  let session;
+  driver.on('error', (error) => { launchError = error; });
+  try {
+    await waitFor('Appium HTTP status', async () => {
+      if (launchError) throw launchError;
+      if (driver.exitCode !== null) throw new Error(`Appium exited with code ${driver.exitCode}`);
+      const status = await request(endpoint, 'GET', '/status', undefined, 3000).catch(() => null);
+      return status?.ready;
+    }, 45000);
+    console.log(`Starting Safari via Appium XCUITest on ${simulator.name}, ${simulator.runtime}`);
+    const url = new URL('/route-planner/?site_lang=ru', process.env.MOTOLIFE_TEST_URL || 'https://motolife.ge').href;
+    session = await request(endpoint, 'POST', '/session', { capabilities: { alwaysMatch: {
+      browserName: 'Safari',
+      platformName: 'iOS',
+      'appium:automationName': 'XCUITest',
+      'appium:udid': simulator.udid,
+      'appium:deviceName': simulator.name,
+      'appium:isHeadless': true,
+      'appium:simulatorStartupTimeout': 300000,
+      'appium:wdaLaunchTimeout': 90000,
+      'appium:wdaStartupRetries': 1,
+    } } }, 510000);
+    assert.equal(session.capabilities.browserName.toLowerCase(), 'safari');
+    const udid = session.capabilities.udid ?? session.capabilities['appium:udid'];
+    if (udid) assert.equal(udid.toUpperCase(), simulator.udid.toUpperCase());
+    console.log(`Connected to Safari via Appium on ${simulator.name}`);
+    await checkIphoneGestures(endpoint, session.sessionId, url);
+  } finally {
+    if (session?.sessionId) await request(endpoint, 'DELETE', `/session/${session.sessionId}`).catch(() => {});
+    driver.kill();
+  }
+}
+
 async function main() {
   if (process.platform !== 'darwin') throw new Error('Apple Safari Simulator requires macOS with Xcode.');
   const deviceName = process.argv[2];
+  if (deviceName === '--iphone-gestures') return runAppiumGestures(process.argv[3]);
   const targets = deviceName ? devices.filter(({ name }) => name === deviceName) : devices;
   if (!targets.length) throw new Error(`Unknown test simulator: ${deviceName}`);
   const { stdout: developerPath } = await exec('/usr/bin/xcode-select', ['--print-path'], { timeout: 10000 });

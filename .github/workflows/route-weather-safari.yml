@@ -3,6 +3,13 @@ name: Route weather · Safari Simulator
 on:
   workflow_dispatch:
     inputs:
+      scenario:
+        description: What to test
+        type: choice
+        options:
+          - route-weather
+          - iphone-gestures
+        default: route-weather
       runner:
         description: GitHub-hosted macOS runner
         type: choice
@@ -15,30 +22,44 @@ permissions:
   contents: read
 
 concurrency:
-  group: route-weather-safari-${{ inputs.runner }}-devices
+  group: route-weather-safari-${{ inputs.scenario }}-${{ inputs.runner }}
   cancel-in-progress: false
 
 jobs:
   safari-simulator:
     name: Safari · ${{ matrix.device }}
     if: ${{ github.event.repository.visibility == 'public' }}
-    runs-on: ${{ inputs.runner == 'macos-15-intel' && 'macos-15-intel' || 'macos-15' }}
+    runs-on: ${{ inputs.scenario == 'iphone-gestures' && 'macos-26' || inputs.runner == 'macos-15-intel' && 'macos-15-intel' || 'macos-15' }}
     timeout-minutes: 15
     strategy:
       fail-fast: false
       matrix:
-        device: ['iPhone 16', 'iPad (A16)']
+        device: ${{ fromJSON(inputs.scenario == 'iphone-gestures' && '["iPhone 17"]' || '["iPhone 16","iPad (A16)"]') }}
     steps:
       - uses: actions/checkout@v6
         with:
           persist-credentials: false
       - name: Select Xcode for the installed iOS 26 simulators
+        if: ${{ inputs.scenario != 'iphone-gestures' }}
         run: |
           sudo xcode-select --switch /Applications/Xcode_26.3.app/Contents/Developer
           xcodebuild -version
       - name: Enable Safari WebDriver
+        if: ${{ inputs.scenario != 'iphone-gestures' }}
         run: sudo /usr/bin/safaridriver --enable
       - name: Test route weather in Safari
+        if: ${{ inputs.scenario != 'iphone-gestures' }}
         env:
           TEST_DEVICE: ${{ matrix.device }}
         run: node scripts/test-route-weather-safari.cjs "$TEST_DEVICE"
+      - name: Test native iPhone Safari gestures with XCUITest
+        if: ${{ inputs.scenario == 'iphone-gestures' }}
+        run: |
+          xcodebuild -version
+          node --version
+          appium_dir="$RUNNER_TEMP/motolife-appium"
+          export APPIUM_HOME="$appium_dir/drivers"
+          npm install --prefix "$appium_dir" --no-save --no-audit --no-fund appium@4.0.2
+          appium_bin="$appium_dir/node_modules/.bin/appium"
+          "$appium_bin" driver install xcuitest@13.8.5
+          node scripts/test-route-weather-safari.cjs --iphone-gestures "$appium_bin"
