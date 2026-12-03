@@ -93,15 +93,34 @@ function sessionCommands(endpoint, sessionId) {
 }
 
 async function pickPlace(driver, kind, query, place) {
+  await driver.click(driver.input(kind));
   const id = await driver.element(driver.input(kind));
   await driver.send('POST', `/element/${id}/value`, { text: query });
+  const typed = await driver.inputValue(kind);
+  if (typed !== query) {
+    console.log(`${kind}: Safari WebDriver typed ${JSON.stringify(typed)} instead of ${JSON.stringify(query)}; setting the text through the page`);
+    await driver.evaluate(
+      'const input = document.querySelector(arguments[0]); input.value = arguments[1]; input.dispatchEvent(new Event("input", { bubbles: true }));',
+      driver.input(kind),
+      query,
+    );
+  }
   const results = `[data-place-results="${kind}"]`;
   const selector = `//*[@data-place-results='${kind}']/button[normalize-space(.)='${place}']`;
-  await waitFor(`the suggestions for ${place}`, () => driver.evaluate(
-    'const list = document.querySelector(arguments[0]); return !list.hidden && Array.from(list.children).some(option => option.textContent.trim() === arguments[1]);',
-    results,
-    place,
-  ));
+  try {
+    await waitFor(`the suggestions for ${place}`, () => driver.evaluate(
+      'const list = document.querySelector(arguments[0]); return !list.hidden && Array.from(list.children).some(option => option.textContent.trim() === arguments[1]);',
+      results,
+      place,
+    ));
+  } catch (error) {
+    const state = await driver.evaluate(
+      'const list = document.querySelector(arguments[0]); const input = document.querySelector(arguments[1]); return { value: input.value, focused: document.activeElement === input, hidden: list.hidden, options: Array.from(list.children).map(option => option.textContent.trim()) };',
+      results,
+      driver.input(kind),
+    ).catch(() => null);
+    throw new Error(`${error.message}: ${JSON.stringify(state)}`, { cause: error });
+  }
   await driver.click(selector, 'xpath');
   assert.equal(await driver.inputValue(kind), place);
 }
@@ -179,12 +198,22 @@ async function runSimulator(endpoint, simulator, simulatorApp, url, outputDir) {
     await simctl(['launch', simulator.udid, 'com.apple.mobilesafari'], 90000);
     console.log(`Opened Mobile Safari on ${simulator.name}`);
 
-    session = await request(endpoint, 'POST', '/session', { capabilities: { firstMatch: [{}], alwaysMatch: {
+    const caps = { capabilities: { firstMatch: [{}], alwaysMatch: {
       browserName: 'safari',
       platformName: 'iOS',
       'safari:useSimulator': true,
       'safari:deviceUDID': simulator.udid,
-    } } }, 90000);
+    } } };
+    for (let attempt = 1; attempt <= 3; attempt++) {
+      try {
+        session = await request(endpoint, 'POST', '/session', caps, 90000);
+        break;
+      } catch (error) {
+        if (attempt === 3 || !/host application never became ready|timed out while connecting to a Safari instance/.test(error.message)) throw error;
+        console.log(`Retrying Safari WebDriver session on ${simulator.name}: ${error.message}`);
+        await delay(5000);
+      }
+    }
     assert.equal(session.capabilities.browserName.toLowerCase(), 'safari');
     assert.equal(session.capabilities['safari:useSimulator'], true);
     assert.equal(session.capabilities['safari:deviceUDID']?.toUpperCase(), simulator.udid.toUpperCase());
