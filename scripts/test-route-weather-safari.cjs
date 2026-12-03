@@ -427,10 +427,120 @@ async function runAppiumGestures(appiumBinary, wdaApp) {
   }
 }
 
+function reportIdbGestures() {
+  let touch = 0;
+  let onMap = false;
+  let mapCentered = false;
+  function recordTouch(event) {
+    if (!event.isTrusted || (event.type === 'pointerdown' && event.pointerType !== 'touch')) return;
+    touch += 1;
+    onMap = Boolean(event.target.closest?.('[data-route-planner-map]'));
+  }
+  addEventListener('touchstart', recordTouch, { capture: true, passive: true });
+  addEventListener('pointerdown', recordTouch, { capture: true, passive: true });
+  async function sample() {
+    const map = document.querySelector('[data-route-planner-map]');
+    const pane = map?.querySelector('.leaflet-map-pane');
+    try {
+      const response = await fetch(`${location.origin}/__gesture_probe`, {
+        method: 'POST',
+        body: JSON.stringify({
+          userAgent: navigator.userAgent,
+          width: screen.width,
+          height: screen.height,
+          scroll: Math.round(window.scrollY),
+          mapX: pane ? Math.round(pane.getBoundingClientRect().left - map.getBoundingClientRect().left) : null,
+          mapCentered,
+          touch,
+          onMap,
+        }),
+      });
+      if ((await response.json()).centerMap && pane && !mapCentered) {
+        map.scrollIntoView({ block: 'center', behavior: 'instant' });
+        mapCentered = true;
+      }
+    } finally {
+      setTimeout(sample, 180);
+    }
+  }
+  addEventListener('DOMContentLoaded', sample, { once: true });
+}
+
+async function runIdbGestures() {
+  const source = 'https://motolife.ge/route-planner/?site_lang=ru';
+  const response = await fetch(source, { signal: AbortSignal.timeout(30000) });
+  assert.ok(response.ok, `Route planner returned HTTP ${response.status}`);
+  const html = await response.text();
+  assert.match(html, /<head\b[^>]*>/i);
+  const instrumented = html.replace(/<head\b[^>]*>/i, (head) => `${head}<base href="${source}"><script>(${reportIdbGestures.toString()})();</script>`);
+  let state;
+  let centerMap = false;
+  const server = http.createServer(async (req, res) => {
+    if (req.method === 'POST' && req.url === '/__gesture_probe') {
+      try {
+        let body = '';
+        for await (const chunk of req) {
+          body += chunk;
+          if (body.length > 4096) throw new Error('Oversized gesture sample');
+        }
+        state = JSON.parse(body);
+        res.writeHead(200, { 'content-type': 'application/json', 'cache-control': 'no-store' });
+        res.end(JSON.stringify({ centerMap }));
+      } catch {
+        res.writeHead(400).end();
+      }
+    } else if (req.method === 'GET' && req.url === '/') {
+      res.writeHead(200, { 'content-type': 'text/html; charset=utf-8' });
+      res.end(instrumented);
+    } else {
+      res.writeHead(404).end();
+    }
+  });
+  await new Promise((resolve, reject) => {
+    server.once('error', reject);
+    server.listen(0, '127.0.0.1', resolve);
+  });
+  try {
+    const simulators = JSON.parse(await simctl(['list', 'devices', 'available', '-j'], 120000));
+    const [phone] = selectSimulators(simulators, [{ name: 'iPhone 17', type: 'com.apple.CoreSimulator.SimDeviceType.iPhone-17' }]);
+    console.log(`Starting native IDB gesture test on ${phone.name}, ${phone.runtime}`);
+    await simctl(['bootstatus', phone.udid, '-b'], 300000);
+    await simctl(['openurl', phone.udid, `http://127.0.0.1:${server.address().port}/`], 45000);
+    const initial = await waitFor('Safari to load the instrumented route planner', () => state?.mapX != null && state, 60000);
+    assert.match(initial.userAgent, /iPhone.*Safari\//);
+
+    async function swipe(from, to, onMap, moved) {
+      const before = state;
+      const coordinates = [from, to].flatMap(([x, y]) => [Math.round(x * before.width), Math.round(y * before.height)]);
+      await exec('idb', ['ui', 'swipe', '--udid', phone.udid, ...coordinates.map(String), '--duration', '0.4'], { timeout: 35000 });
+      try {
+        return await waitFor(`native swipe at ${coordinates.join(', ')}`, () => (
+          state.touch > before.touch && state.onMap === onMap && moved(before, state) && state
+        ));
+      } catch (error) {
+        throw new Error(`${error.message}; before ${JSON.stringify(before)}; after ${JSON.stringify(state)}`, { cause: error });
+      }
+    }
+
+    const down = await swipe([.35, .69], [.35, .40], false, (before, after) => after.scroll - before.scroll >= 60);
+    console.log(`PASS iPhone swipe up scrolled the page down (${initial.scroll} → ${down.scroll} CSS px; IDB)`);
+    const up = await swipe([.35, .32], [.35, .61], false, (before, after) => before.scroll - after.scroll >= 60);
+    console.log(`PASS iPhone swipe down scrolled the page up (${down.scroll} → ${up.scroll} CSS px; IDB)`);
+
+    centerMap = true;
+    const centered = await waitFor('the map to be centered for the horizontal gesture', () => state.mapCentered && state);
+    const left = await swipe([.72, .5], [.28, .5], true, (before, after) => before.mapX - after.mapX >= 35);
+    console.log(`PASS iPhone swipe left panned the map (${centered.mapX} → ${left.mapX} CSS px; IDB)`);
+  } finally {
+    server.close();
+  }
+}
+
 async function main() {
   if (process.platform !== 'darwin') throw new Error('Apple Safari Simulator requires macOS with Xcode.');
   const deviceName = process.argv[2];
   if (deviceName === '--iphone-gestures') return runAppiumGestures(process.argv[3], process.argv[4]);
+  if (deviceName === '--iphone-gestures-idb') return runIdbGestures();
   const targets = deviceName ? devices.filter(({ name }) => name === deviceName) : devices;
   if (!targets.length) throw new Error(`Unknown test simulator: ${deviceName}`);
   const { stdout: developerPath } = await exec('/usr/bin/xcode-select', ['--print-path'], { timeout: 10000 });
@@ -471,7 +581,7 @@ async function main() {
 
 if (require.main === module) {
   main().catch((error) => {
-    console.error(error.message);
+    console.error(`Error: ${error.message}`);
     process.exitCode = 1;
   });
 }

@@ -9,6 +9,7 @@ on:
         options:
           - route-weather
           - iphone-gestures
+          - iphone-gestures-idb
         default: route-weather
       runner:
         description: GitHub-hosted macOS runner
@@ -29,26 +30,26 @@ jobs:
   safari-simulator:
     name: Safari · ${{ matrix.device }}
     if: ${{ github.event.repository.visibility == 'public' }}
-    runs-on: ${{ inputs.scenario == 'iphone-gestures' && 'macos-26' || inputs.runner == 'macos-15-intel' && 'macos-15-intel' || 'macos-15' }}
+    runs-on: ${{ inputs.scenario != 'route-weather' && 'macos-26' || inputs.runner == 'macos-15-intel' && 'macos-15-intel' || 'macos-15' }}
     timeout-minutes: 15
     strategy:
       fail-fast: false
       matrix:
-        device: ${{ fromJSON(inputs.scenario == 'iphone-gestures' && '["iPhone 17"]' || '["iPhone 16","iPad (A16)"]') }}
+        device: ${{ fromJSON(inputs.scenario != 'route-weather' && '["iPhone 17"]' || '["iPhone 16","iPad (A16)"]') }}
     steps:
       - uses: actions/checkout@v6
         with:
           persist-credentials: false
       - name: Select Xcode for the installed iOS 26 simulators
-        if: ${{ inputs.scenario != 'iphone-gestures' }}
+        if: ${{ inputs.scenario == 'route-weather' }}
         run: |
           sudo xcode-select --switch /Applications/Xcode_26.3.app/Contents/Developer
           xcodebuild -version
       - name: Enable Safari WebDriver
-        if: ${{ inputs.scenario != 'iphone-gestures' }}
+        if: ${{ inputs.scenario == 'route-weather' }}
         run: sudo /usr/bin/safaridriver --enable
       - name: Test route weather in Safari
-        if: ${{ inputs.scenario != 'iphone-gestures' }}
+        if: ${{ inputs.scenario == 'route-weather' }}
         env:
           TEST_DEVICE: ${{ matrix.device }}
         run: node scripts/test-route-weather-safari.cjs "$TEST_DEVICE"
@@ -70,3 +71,14 @@ jobs:
       - name: Test native iPhone Safari gestures with XCUITest
         if: ${{ inputs.scenario == 'iphone-gestures' }}
         run: node scripts/test-route-weather-safari.cjs --iphone-gestures "$MOTOLIFE_APPIUM_BIN" "$MOTOLIFE_WDA_APP"
+      - name: Install iOS Development Bridge
+        if: ${{ inputs.scenario == 'iphone-gestures-idb' }}
+        env:
+          HOMEBREW_NO_AUTO_UPDATE: '1'
+        run: |
+          brew tap meta/fb
+          if brew help trust >/dev/null 2>&1; then brew trust meta/fb; fi
+          brew install meta/fb/idb
+      - name: Test native iPhone Safari gestures with IDB
+        if: ${{ inputs.scenario == 'iphone-gestures-idb' }}
+        run: node scripts/test-route-weather-safari.cjs --iphone-gestures-idb
