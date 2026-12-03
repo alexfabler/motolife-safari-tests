@@ -1,0 +1,219 @@
+const assert = require('node:assert/strict');
+const { execFile, spawn } = require('node:child_process');
+const { mkdir, writeFile } = require('node:fs/promises');
+const net = require('node:net');
+const path = require('node:path');
+const { setTimeout: delay } = require('node:timers/promises');
+const { promisify } = require('node:util');
+
+const exec = promisify(execFile);
+const elementKey = 'element-6066-11e4-a52e-4f735466cecf';
+const devices = [
+  { name: 'iPhone 16', type: 'com.apple.CoreSimulator.SimDeviceType.iPhone-16' },
+  { name: 'iPad (A16)', type: 'com.apple.CoreSimulator.SimDeviceType.iPad-A16' },
+];
+
+async function waitFor(description, probe, timeout = 12000) {
+  const deadline = Date.now() + timeout;
+  do {
+    const result = await probe();
+    if (result) return result;
+    await delay(200);
+  } while (Date.now() < deadline);
+  throw new Error(`Timed out waiting for ${description}`);
+}
+
+async function request(endpoint, method, pathname, body, timeout = 10000) {
+  const response = await fetch(endpoint + pathname, {
+    method,
+    headers: { 'content-type': 'application/json' },
+    body: JSON.stringify(body),
+    signal: AbortSignal.timeout(timeout),
+  });
+  const { value } = await response.json();
+  if (!response.ok) {
+    const error = new Error(value?.message || `WebDriver HTTP ${response.status}`);
+    error.code = value?.error;
+    throw error;
+  }
+  return value;
+}
+
+function sessionCommands(endpoint, sessionId) {
+  const base = `/session/${encodeURIComponent(sessionId)}`;
+  const send = (method, pathname, body, timeout) => request(endpoint, method, base + pathname, body, timeout);
+  const evaluate = (script, ...args) => send('POST', '/execute/sync', { script, args });
+  const find = async (using, value) => {
+    try {
+      const result = await send('POST', '/element', { using, value });
+      return result[elementKey];
+    } catch (error) {
+      if (error.code === 'no such element') return null;
+      throw error;
+    }
+  };
+  const element = (selector, using = 'css selector') => waitFor(selector, () => find(using, selector));
+  const click = async (selector, using) => {
+    const id = await element(selector, using);
+    await evaluate('arguments[0].scrollIntoView({ block: "center", inline: "nearest", behavior: "instant" })', { [elementKey]: id });
+    return send('POST', `/element/${id}/click`, {});
+  };
+  const input = (kind) => `[data-place-input="${kind}"]`;
+  const inputValue = (kind) => evaluate('return document.querySelector(arguments[0]).value', input(kind));
+  return { send, evaluate, element, click, input, inputValue };
+}
+
+async function pickPlace(driver, kind, query, place) {
+  const id = await driver.element(driver.input(kind));
+  await driver.send('POST', `/element/${id}/value`, { text: query });
+  const results = `[data-place-results="${kind}"]`;
+  const selector = `//*[@data-place-results='${kind}']/button[normalize-space(.)='${place}']`;
+  await waitFor(`the suggestions for ${place}`, () => driver.evaluate(
+    'const list = document.querySelector(arguments[0]); return !list.hidden && Array.from(list.children).some(option => option.textContent.trim() === arguments[1]);',
+    results,
+    place,
+  ));
+  await driver.click(selector, 'xpath');
+  assert.equal(await driver.inputValue(kind), place);
+}
+
+async function checkRouteWeather(endpoint, sessionId, url) {
+  const driver = sessionCommands(endpoint, sessionId);
+  await driver.send('POST', '/timeouts', { implicit: 0, pageLoad: 45000, script: 10000 });
+  await driver.send('POST', '/url', { url }, 50000);
+  await driver.element('[data-route-planner-map] .route-map-toolbox');
+  await pickPlace(driver, 'start', 'Bat', 'Батуми');
+  await pickPlace(driver, 'end', 'Khu', 'Хуло');
+  await driver.click('[data-route-add-waypoint]');
+  await pickPlace(driver, 'waypoint-1', 'Ked', 'Кеда');
+  await driver.click('[data-route-planner-form] button[type="submit"]');
+
+  const message = () => driver.evaluate('return document.querySelector("[data-route-planner-message]").textContent.trim()');
+  try {
+    await waitFor('the route summary', () => driver.evaluate('return !document.querySelector("[data-route-summary]").hidden'), 30000);
+  } catch (error) {
+    throw new Error(`Route result missing. Planner message: ${await message()}`, { cause: error });
+  }
+  assert.equal(await message(), 'Батуми → Кеда → Хуло');
+  const distance = await driver.evaluate('return document.querySelector("[data-route-distance]").textContent.trim()');
+  assert.match(distance, /\d.*км/);
+  assert.ok(await driver.evaluate('return document.documentElement.scrollWidth <= document.documentElement.clientWidth'), 'Horizontal page overflow');
+
+  await driver.click('[data-route-jump]');
+  await driver.click('.route-planner-marker[aria-label*="· Хуло ·"]');
+  await driver.element('.leaflet-popup-content');
+  const weather = await driver.evaluate('return document.querySelector(".leaflet-popup-content").textContent');
+  assert.match(weather, /Хуло.*\d+\s*°C/);
+  await driver.click('.leaflet-popup-close-button');
+  await waitFor('the weather popup to close', () => driver.evaluate('return !document.querySelector(".leaflet-popup-close-button")'));
+
+  await driver.click('[data-route-swap]');
+  assert.equal(await driver.inputValue('start'), 'Хуло');
+  assert.equal(await driver.inputValue('end'), 'Батуми');
+  assert.equal(await driver.inputValue('waypoint-1'), 'Кеда');
+}
+
+async function choosePort() {
+  const server = net.createServer();
+  return new Promise((resolve, reject) => {
+    server.once('error', reject);
+    server.listen(0, '127.0.0.1', () => {
+      const { port } = server.address();
+      server.close((error) => error ? reject(error) : resolve(port));
+    });
+  });
+}
+
+function selectSimulators(simctlOutput) {
+  const runtimes = Object.entries(simctlOutput.devices)
+    .filter(([runtime]) => runtime.includes('.iOS-'))
+    .sort(([a], [b]) => b.localeCompare(a, 'en', { numeric: true }));
+  return devices.map((target) => {
+    for (const [runtime, simulators] of runtimes) {
+      const simulator = simulators.find((entry) => entry.isAvailable && (entry.deviceTypeIdentifier === target.type || entry.name === target.name));
+      if (simulator) return { ...simulator, runtime };
+    }
+    throw new Error(`Xcode Simulator is missing an available ${target.name}`);
+  });
+}
+
+async function runSimulator(simulator, url, outputDir) {
+  let startedSimulator = false;
+  let driver;
+  let launchError;
+  let endpoint;
+  let session;
+
+  try {
+    if (simulator.state === 'Shutdown') {
+      await exec('xcrun', ['simctl', 'boot', simulator.udid], { timeout: 90000 });
+      startedSimulator = true;
+    }
+    await exec('xcrun', ['simctl', 'bootstatus', simulator.udid, '-b'], { timeout: 180000 });
+
+    const port = await choosePort();
+    endpoint = `http://127.0.0.1:${port}`;
+    driver = spawn('/usr/bin/safaridriver', ['--port', String(port)], { stdio: 'ignore' });
+    driver.on('error', (error) => { launchError = error; });
+    await waitFor('safaridriver', async () => {
+      if (launchError) throw launchError;
+      if (driver.exitCode !== null) throw new Error(`safaridriver exited with code ${driver.exitCode}`);
+      const status = await request(endpoint, 'GET', '/status', undefined, 1500).catch(() => null);
+      return status?.ready;
+    });
+
+    session = await request(endpoint, 'POST', '/session', { capabilities: { alwaysMatch: {
+      browserName: 'safari',
+      platformName: 'iOS',
+      'safari:useSimulator': true,
+      'safari:deviceUDID': simulator.udid,
+    } } }, 90000);
+    assert.equal(session.capabilities.browserName.toLowerCase(), 'safari');
+    assert.equal(session.capabilities['safari:useSimulator'], true);
+    assert.equal(session.capabilities['safari:deviceUDID']?.toUpperCase(), simulator.udid.toUpperCase());
+
+    await checkRouteWeather(endpoint, session.sessionId, url);
+    console.log(`PASS Safari ${session.capabilities.browserVersion}, ${simulator.name}, ${simulator.runtime}`);
+  } catch (error) {
+    console.error(`FAIL ${simulator.name} — ${error.message}`);
+    process.exitCode = 1;
+    if (session?.sessionId) {
+      try {
+        const screenshot = await request(endpoint, 'GET', `/session/${session.sessionId}/screenshot`);
+        await mkdir(outputDir, { recursive: true });
+        const filename = `${simulator.name.replace(/[^a-z0-9-]/gi, '-')}.png`;
+        await writeFile(path.join(outputDir, filename), Buffer.from(screenshot, 'base64'));
+        console.error(`Screenshot: ${path.join(outputDir, filename)}`);
+      } catch (screenshotError) {
+        console.error(`Screenshot unavailable — ${screenshotError.message}`);
+      }
+    }
+  } finally {
+    if (session?.sessionId) await request(endpoint, 'DELETE', `/session/${session.sessionId}`).catch(() => {});
+    driver?.kill();
+    if (startedSimulator) {
+      await exec('xcrun', ['simctl', 'shutdown', simulator.udid], { timeout: 30000 }).catch((error) => {
+        console.error(`Could not stop ${simulator.name} — ${error.message}`);
+        process.exitCode = 1;
+      });
+    }
+  }
+}
+
+async function main() {
+  if (process.platform !== 'darwin') throw new Error('Apple Safari Simulator requires macOS with Xcode.');
+  const { stdout } = await exec('xcrun', ['simctl', 'list', 'devices', 'available', '-j'], { timeout: 30000 });
+  const simulators = selectSimulators(JSON.parse(stdout));
+  const url = new URL('/route-planner/?site_lang=ru', process.env.MOTOLIFE_TEST_URL || 'https://motolife.ge').href;
+  const outputDir = path.resolve(__dirname, '../outputs/route-weather-safari', new Date().toISOString().replace(/[:.]/g, '-'));
+  for (const simulator of simulators) await runSimulator(simulator, url, outputDir);
+}
+
+if (require.main === module) {
+  main().catch((error) => {
+    console.error(error.message);
+    process.exitCode = 1;
+  });
+}
+
+module.exports = { checkRouteWeather, selectSimulators };
