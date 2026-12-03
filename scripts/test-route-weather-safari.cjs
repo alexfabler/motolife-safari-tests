@@ -1,6 +1,7 @@
 const assert = require('node:assert/strict');
 const { execFile, spawn } = require('node:child_process');
 const { mkdir, writeFile } = require('node:fs/promises');
+const http = require('node:http');
 const net = require('node:net');
 const path = require('node:path');
 const { setTimeout: delay } = require('node:timers/promises');
@@ -34,15 +35,33 @@ async function waitFor(description, probe, timeout = 12000) {
 }
 
 async function request(endpoint, method, pathname, body, timeout = 10000) {
-  const response = await fetch(endpoint + pathname, {
-    method,
-    headers: { 'content-type': 'application/json' },
-    body: JSON.stringify(body),
-    signal: AbortSignal.timeout(timeout),
+  const payload = body === undefined ? undefined : JSON.stringify(body);
+  const { statusCode, data } = await new Promise((resolve, reject) => {
+    const headers = payload === undefined ? {} : {
+      'content-type': 'application/json; charset=utf-8',
+      'content-length': Buffer.byteLength(payload),
+    };
+    const command = http.request(endpoint + pathname, { method, headers, agent: false, signal: AbortSignal.timeout(timeout) }, async (response) => {
+      try {
+        response.setEncoding('utf8');
+        let data = '';
+        for await (const chunk of response) data += chunk;
+        resolve({ statusCode: response.statusCode, data });
+      } catch (error) {
+        reject(error);
+      }
+    });
+    command.on('error', reject);
+    command.end(payload);
   });
-  const { value } = await response.json();
-  if (!response.ok) {
-    const error = new Error(value?.message || `WebDriver HTTP ${response.status}`);
+  let value;
+  try {
+    ({ value } = JSON.parse(data));
+  } catch (error) {
+    throw new Error(`WebDriver returned invalid JSON for ${method} ${pathname} (HTTP ${statusCode})`, { cause: error });
+  }
+  if (statusCode >= 400) {
+    const error = new Error(value?.message || `WebDriver HTTP ${statusCode}`);
     error.code = value?.error;
     throw error;
   }
@@ -147,11 +166,8 @@ function selectSimulators(simctlOutput) {
   });
 }
 
-async function runSimulator(simulator, url, outputDir) {
+async function runSimulator(endpoint, simulator, url, outputDir) {
   let startedSimulator = false;
-  let driver;
-  let launchError;
-  let endpoint;
   let session;
 
   try {
@@ -160,18 +176,7 @@ async function runSimulator(simulator, url, outputDir) {
     await simctl(['bootstatus', simulator.udid, '-b'], 300000);
     console.log(`Booted ${simulator.name}`);
 
-    const port = await choosePort();
-    endpoint = `http://127.0.0.1:${port}`;
-    driver = spawn('/usr/bin/safaridriver', ['--port', String(port)], { stdio: 'ignore' });
-    driver.on('error', (error) => { launchError = error; });
-    await waitFor('safaridriver', async () => {
-      if (launchError) throw launchError;
-      if (driver.exitCode !== null) throw new Error(`safaridriver exited with code ${driver.exitCode}`);
-      const status = await request(endpoint, 'GET', '/status', undefined, 1500).catch(() => null);
-      return status?.ready;
-    });
-
-    session = await request(endpoint, 'POST', '/session', { capabilities: { alwaysMatch: {
+    session = await request(endpoint, 'POST', '/session', { capabilities: { firstMatch: [{}], alwaysMatch: {
       browserName: 'safari',
       platformName: 'iOS',
       'safari:useSimulator': true,
@@ -200,7 +205,6 @@ async function runSimulator(simulator, url, outputDir) {
     }
   } finally {
     if (session?.sessionId) await request(endpoint, 'DELETE', `/session/${session.sessionId}`).catch(() => {});
-    driver?.kill();
     if (startedSimulator) {
       await simctl(['shutdown', simulator.udid], 60000).catch((error) => {
         console.error(`Could not stop ${simulator.name} — ${error.message}`);
@@ -212,12 +216,38 @@ async function runSimulator(simulator, url, outputDir) {
 
 async function main() {
   if (process.platform !== 'darwin') throw new Error('Apple Safari Simulator requires macOS with Xcode.');
-  console.log('Discovering available iPhone and iPad simulators');
-  const stdout = await simctl(['list', 'devices', 'available', '-j'], 180000);
-  const simulators = selectSimulators(JSON.parse(stdout));
-  const url = new URL('/route-planner/?site_lang=ru', process.env.MOTOLIFE_TEST_URL || 'https://motolife.ge').href;
-  const outputDir = path.resolve(__dirname, '../outputs/route-weather-safari', new Date().toISOString().replace(/[:.]/g, '-'));
-  for (const simulator of simulators) await runSimulator(simulator, url, outputDir);
+  const port = await choosePort();
+  const endpoint = `http://localhost:${port}`;
+  const driver = spawn('/usr/bin/safaridriver', ['-p', String(port)], { stdio: ['ignore', 'inherit', 'inherit'] });
+  let launchError;
+  let statusError;
+  driver.on('error', (error) => { launchError = error; });
+  try {
+    try {
+      await waitFor('safaridriver HTTP status', async () => {
+        if (launchError) throw launchError;
+        if (driver.exitCode !== null) throw new Error(`safaridriver exited with code ${driver.exitCode}`);
+        try {
+          const status = await request(endpoint, 'GET', '/status', undefined, 3000);
+          return status && typeof status === 'object';
+        } catch (error) {
+          statusError = error;
+          return false;
+        }
+      }, 60000);
+    } catch (error) {
+      throw new Error([error.message, statusError?.message].filter(Boolean).join(': '), { cause: error });
+    }
+    console.log('Safari WebDriver is responding');
+    console.log('Discovering available iPhone and iPad simulators');
+    const stdout = await simctl(['list', 'devices', 'available', '-j'], 180000);
+    const simulators = selectSimulators(JSON.parse(stdout));
+    const url = new URL('/route-planner/?site_lang=ru', process.env.MOTOLIFE_TEST_URL || 'https://motolife.ge').href;
+    const outputDir = path.resolve(__dirname, '../outputs/route-weather-safari', new Date().toISOString().replace(/[:.]/g, '-'));
+    for (const simulator of simulators) await runSimulator(endpoint, simulator, url, outputDir);
+  } finally {
+    driver.kill();
+  }
 }
 
 if (require.main === module) {
