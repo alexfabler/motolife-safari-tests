@@ -1,8 +1,9 @@
 const assert = require('node:assert/strict');
 const { execFile, spawn } = require('node:child_process');
-const { mkdir, writeFile } = require('node:fs/promises');
+const { mkdir, mkdtemp, writeFile } = require('node:fs/promises');
 const http = require('node:http');
 const net = require('node:net');
+const os = require('node:os');
 const path = require('node:path');
 const { setTimeout: delay } = require('node:timers/promises');
 const { promisify } = require('node:util');
@@ -500,11 +501,16 @@ async function runIdbGestures() {
     server.once('error', reject);
     server.listen(0, '127.0.0.1', resolve);
   });
+  let phone;
   try {
     const simulators = JSON.parse(await simctl(['list', 'devices', 'available', '-j'], 120000));
-    const [phone] = selectSimulators(simulators, [{ name: 'iPhone 17', type: 'com.apple.CoreSimulator.SimDeviceType.iPhone-17' }]);
+    [phone] = selectSimulators(simulators, [{ name: 'iPhone 17', type: 'com.apple.CoreSimulator.SimDeviceType.iPhone-17' }]);
     console.log(`Starting native IDB gesture test on ${phone.name}, ${phone.runtime}`);
+    const { stdout: developerPath } = await exec('/usr/bin/xcode-select', ['--print-path'], { timeout: 10000 });
+    const simulatorApp = path.join(developerPath.trim(), 'Applications', 'Simulator.app');
+    await exec('/usr/bin/open', ['-a', simulatorApp, '--args', '-CurrentDeviceUDID', phone.udid], { timeout: 30000 });
     await simctl(['bootstatus', phone.udid, '-b'], 300000);
+    await simctl(['launch', phone.udid, 'com.apple.mobilesafari'], 60000);
     await simctl(['openurl', phone.udid, `http://127.0.0.1:${server.address().port}/`], 45000);
     const initial = await waitFor('Safari to load the instrumented route planner', () => state?.mapX != null && state, 60000);
     assert.match(initial.userAgent, /iPhone.*Safari\//);
@@ -531,8 +537,33 @@ async function runIdbGestures() {
     const centered = await waitFor('the map to be centered for the horizontal gesture', () => state.mapCentered && state);
     const left = await swipe([.72, .5], [.28, .5], true, (before, after) => before.mapX - after.mapX >= 35);
     console.log(`PASS iPhone swipe left panned the map (${centered.mapX} → ${left.mapX} CSS px; IDB)`);
+  } catch (error) {
+    if (phone) await logSimulatorScreen(phone.udid);
+    throw error;
   } finally {
     server.close();
+  }
+}
+
+async function logSimulatorScreen(udid) {
+  try {
+    const temporary = await mkdtemp(path.join(os.tmpdir(), 'motolife-gesture-'));
+    const screenshot = path.join(temporary, 'screen.png');
+    await simctl(['io', udid, 'screenshot', screenshot], 15000);
+    const swift = `
+      import Foundation
+      import Vision
+      let request = VNRecognizeTextRequest()
+      request.recognitionLanguages = ["en-US", "ru-RU"]
+      try VNImageRequestHandler(url: URL(fileURLWithPath: CommandLine.arguments[1])).perform([request])
+      for result in request.results ?? [] {
+        if let text = result.topCandidates(1).first { print(text.string) }
+      }
+    `;
+    const { stdout } = await exec('xcrun', ['swift', '-e', swift, screenshot], { timeout: 45000 });
+    console.log(`iPhone screenshot text:\n${stdout.trim()}`);
+  } catch (error) {
+    console.log(`iPhone screenshot diagnostics unavailable: ${error.message}`);
   }
 }
 
