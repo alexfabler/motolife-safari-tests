@@ -13,6 +13,16 @@ const devices = [
   { name: 'iPad (A16)', type: 'com.apple.CoreSimulator.SimDeviceType.iPad-A16' },
 ];
 
+async function simctl(args, timeout) {
+  try {
+    return (await exec('xcrun', ['simctl', ...args], { timeout, maxBuffer: 8 * 1024 * 1024 })).stdout;
+  } catch (error) {
+    const detail = [error.stderr, error.stdout].filter(Boolean).join('\n').trim();
+    const status = error.killed ? `timed out after ${timeout / 1000}s` : `exited with ${error.code || error.signal}`;
+    throw new Error(`simctl ${args.join(' ')} ${status}${detail ? `\n${detail}` : ''}`, { cause: error });
+  }
+}
+
 async function waitFor(description, probe, timeout = 12000) {
   const deadline = Date.now() + timeout;
   do {
@@ -146,11 +156,9 @@ async function runSimulator(simulator, url, outputDir) {
 
   try {
     console.log(`Preparing ${simulator.name}, ${simulator.runtime}`);
-    if (simulator.state === 'Shutdown') {
-      await exec('xcrun', ['simctl', 'boot', simulator.udid], { timeout: 90000 });
-      startedSimulator = true;
-    }
-    await exec('xcrun', ['simctl', 'bootstatus', simulator.udid, '-b'], { timeout: 180000 });
+    startedSimulator = simulator.state === 'Shutdown';
+    await simctl(['bootstatus', simulator.udid, '-b'], 300000);
+    console.log(`Booted ${simulator.name}`);
 
     const port = await choosePort();
     endpoint = `http://127.0.0.1:${port}`;
@@ -194,7 +202,7 @@ async function runSimulator(simulator, url, outputDir) {
     if (session?.sessionId) await request(endpoint, 'DELETE', `/session/${session.sessionId}`).catch(() => {});
     driver?.kill();
     if (startedSimulator) {
-      await exec('xcrun', ['simctl', 'shutdown', simulator.udid], { timeout: 30000 }).catch((error) => {
+      await simctl(['shutdown', simulator.udid], 60000).catch((error) => {
         console.error(`Could not stop ${simulator.name} — ${error.message}`);
         process.exitCode = 1;
       });
@@ -205,10 +213,7 @@ async function runSimulator(simulator, url, outputDir) {
 async function main() {
   if (process.platform !== 'darwin') throw new Error('Apple Safari Simulator requires macOS with Xcode.');
   console.log('Discovering available iPhone and iPad simulators');
-  const { stdout } = await exec('xcrun', ['simctl', 'list', 'devices', 'available', '-j'], {
-    timeout: 180000,
-    maxBuffer: 8 * 1024 * 1024,
-  });
+  const stdout = await simctl(['list', 'devices', 'available', '-j'], 180000);
   const simulators = selectSimulators(JSON.parse(stdout));
   const url = new URL('/route-planner/?site_lang=ru', process.env.MOTOLIFE_TEST_URL || 'https://motolife.ge').href;
   const outputDir = path.resolve(__dirname, '../outputs/route-weather-safari', new Date().toISOString().replace(/[:.]/g, '-'));
@@ -217,7 +222,7 @@ async function main() {
 
 if (require.main === module) {
   main().catch((error) => {
-    console.error(error.killed ? `Simulator discovery timed out: ${error.cmd}` : error.message);
+    console.error(error.message);
     process.exitCode = 1;
   });
 }
