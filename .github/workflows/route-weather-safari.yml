@@ -52,7 +52,7 @@ jobs:
         env:
           TEST_DEVICE: ${{ matrix.device }}
         run: node scripts/test-route-weather-safari.cjs "$TEST_DEVICE"
-      - name: Test native iPhone Safari gestures with XCUITest
+      - name: Install Appium and download its prebuilt simulator agent
         if: ${{ inputs.scenario == 'iphone-gestures' }}
         run: |
           xcodebuild -version
@@ -62,4 +62,11 @@ jobs:
           npm install --prefix "$appium_dir" --no-save --no-audit --no-fund appium@4.0.2
           appium_bin="$appium_dir/node_modules/.bin/appium"
           "$appium_bin" driver install xcuitest@13.8.5
-          node scripts/test-route-weather-safari.cjs --iphone-gestures "$appium_bin"
+          wda_dir="$RUNNER_TEMP/motolife-wda"
+          "$appium_bin" driver run xcuitest download-wda -- --outdir "$wda_dir" --kind sim --platform ios
+          wda_app="$(find "$wda_dir" -type d -name WebDriverAgentRunner-Runner.app -print)"
+          test -d "$wda_app"
+          printf 'APPIUM_HOME=%s\nMOTOLIFE_APPIUM_BIN=%s\nMOTOLIFE_WDA_APP=%s\n' "$APPIUM_HOME" "$appium_bin" "$wda_app" >> "$GITHUB_ENV"
+      - name: Test native iPhone Safari gestures with XCUITest
+        if: ${{ inputs.scenario == 'iphone-gestures' }}
+        run: node scripts/test-route-weather-safari.cjs --iphone-gestures "$MOTOLIFE_APPIUM_BIN" "$MOTOLIFE_WDA_APP"

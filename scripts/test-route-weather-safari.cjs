@@ -368,8 +368,8 @@ async function checkIphoneGestures(endpoint, sessionId, url) {
   console.log(`PASS iPhone swipe left panned the map (${initialX} → ${left.position} CSS px)`);
 }
 
-async function runAppiumGestures(appiumBinary) {
-  if (!appiumBinary) throw new Error('The Appium executable is required');
+async function runAppiumGestures(appiumBinary, wdaApp) {
+  if (!appiumBinary || !wdaApp) throw new Error('The Appium executable and prebuilt simulator agent are required');
   const stdout = await simctl(['list', 'devices', 'available', '-j'], 120000);
   const [simulator] = selectSimulators(JSON.parse(stdout), [{
     name: 'iPhone 17',
@@ -400,6 +400,8 @@ async function runAppiumGestures(appiumBinary) {
       'appium:deviceName': simulator.name,
       'appium:isHeadless': true,
       'appium:simulatorStartupTimeout': 300000,
+      'appium:usePreinstalledWDA': true,
+      'appium:prebuiltWDAPath': wdaApp,
       'appium:wdaLaunchTimeout': 90000,
       'appium:wdaStartupRetries': 1,
     } } }, 510000);
@@ -417,7 +419,7 @@ async function runAppiumGestures(appiumBinary) {
 async function main() {
   if (process.platform !== 'darwin') throw new Error('Apple Safari Simulator requires macOS with Xcode.');
   const deviceName = process.argv[2];
-  if (deviceName === '--iphone-gestures') return runAppiumGestures(process.argv[3]);
+  if (deviceName === '--iphone-gestures') return runAppiumGestures(process.argv[3], process.argv[4]);
   const targets = deviceName ? devices.filter(({ name }) => name === deviceName) : devices;
   if (!targets.length) throw new Error(`Unknown test simulator: ${deviceName}`);
   const { stdout: developerPath } = await exec('/usr/bin/xcode-select', ['--print-path'], { timeout: 10000 });
