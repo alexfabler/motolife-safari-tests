@@ -145,6 +145,7 @@ async function runSimulator(simulator, url, outputDir) {
   let session;
 
   try {
+    console.log(`Preparing ${simulator.name}, ${simulator.runtime}`);
     if (simulator.state === 'Shutdown') {
       await exec('xcrun', ['simctl', 'boot', simulator.udid], { timeout: 90000 });
       startedSimulator = true;
@@ -171,6 +172,7 @@ async function runSimulator(simulator, url, outputDir) {
     assert.equal(session.capabilities.browserName.toLowerCase(), 'safari');
     assert.equal(session.capabilities['safari:useSimulator'], true);
     assert.equal(session.capabilities['safari:deviceUDID']?.toUpperCase(), simulator.udid.toUpperCase());
+    console.log(`Connected to Safari ${session.capabilities.browserVersion} on ${simulator.name}`);
 
     await checkRouteWeather(endpoint, session.sessionId, url);
     console.log(`PASS Safari ${session.capabilities.browserVersion}, ${simulator.name}, ${simulator.runtime}`);
@@ -202,7 +204,11 @@ async function runSimulator(simulator, url, outputDir) {
 
 async function main() {
   if (process.platform !== 'darwin') throw new Error('Apple Safari Simulator requires macOS with Xcode.');
-  const { stdout } = await exec('xcrun', ['simctl', 'list', 'devices', 'available', '-j'], { timeout: 30000 });
+  console.log('Discovering available iPhone and iPad simulators');
+  const { stdout } = await exec('xcrun', ['simctl', 'list', 'devices', 'available', '-j'], {
+    timeout: 180000,
+    maxBuffer: 8 * 1024 * 1024,
+  });
   const simulators = selectSimulators(JSON.parse(stdout));
   const url = new URL('/route-planner/?site_lang=ru', process.env.MOTOLIFE_TEST_URL || 'https://motolife.ge').href;
   const outputDir = path.resolve(__dirname, '../outputs/route-weather-safari', new Date().toISOString().replace(/[:.]/g, '-'));
@@ -211,7 +217,7 @@ async function main() {
 
 if (require.main === module) {
   main().catch((error) => {
-    console.error(error.message);
+    console.error(error.killed ? `Simulator discovery timed out: ${error.cmd}` : error.message);
     process.exitCode = 1;
   });
 }
