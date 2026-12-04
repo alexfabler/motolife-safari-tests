@@ -10,6 +10,7 @@ on:
           - route-weather
           - iphone-gestures
           - iphone-gestures-idb
+          - iphone-gestures-safari-18
         default: route-weather
       runner:
         description: GitHub-hosted macOS runner
@@ -30,12 +31,12 @@ jobs:
   safari-simulator:
     name: Safari · ${{ matrix.device }}
     if: ${{ github.event.repository.visibility == 'public' }}
-    runs-on: ${{ inputs.scenario != 'route-weather' && 'macos-26' || inputs.runner == 'macos-15-intel' && 'macos-15-intel' || 'macos-15' }}
+    runs-on: ${{ (inputs.scenario == 'iphone-gestures-safari-18' || (inputs.scenario == 'route-weather' && inputs.runner == 'macos-15-intel')) && 'macos-15-intel' || inputs.scenario == 'route-weather' && 'macos-15' || 'macos-26' }}
     timeout-minutes: 15
     strategy:
       fail-fast: false
       matrix:
-        device: ${{ fromJSON(inputs.scenario != 'route-weather' && '["iPhone 17"]' || '["iPhone 16","iPad (A16)"]') }}
+        device: ${{ fromJSON(inputs.scenario == 'route-weather' && '["iPhone 16","iPad (A16)"]' || inputs.scenario == 'iphone-gestures-safari-18' && '["iPhone 16"]' || '["iPhone 17"]') }}
     steps:
       - uses: actions/checkout@v6
         with:
@@ -46,7 +47,7 @@ jobs:
           sudo xcode-select --switch /Applications/Xcode_26.3.app/Contents/Developer
           xcodebuild -version
       - name: Enable Safari WebDriver
-        if: ${{ inputs.scenario == 'route-weather' }}
+        if: ${{ inputs.scenario == 'route-weather' || inputs.scenario == 'iphone-gestures-safari-18' }}
         run: sudo /usr/bin/safaridriver --enable
       - name: Test route weather in Safari
         if: ${{ inputs.scenario == 'route-weather' }}
@@ -82,3 +83,9 @@ jobs:
       - name: Test native iPhone Safari gestures with IDB
         if: ${{ inputs.scenario == 'iphone-gestures-idb' }}
         run: node scripts/test-route-weather-safari.cjs --iphone-gestures-idb
+      - name: Test iPhone touch actions with Apple Safari WebDriver
+        if: ${{ inputs.scenario == 'iphone-gestures-safari-18' }}
+        run: |
+          sudo xcode-select --switch /Applications/Xcode_16.4.app/Contents/Developer
+          xcodebuild -version
+          node scripts/test-route-weather-safari.cjs --iphone-gestures-safari-18

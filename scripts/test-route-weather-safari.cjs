@@ -203,7 +203,7 @@ function selectSimulators(simctlOutput, targets = devices) {
   });
 }
 
-async function runSimulator(endpoint, simulator, simulatorApp, url, outputDir) {
+async function runSimulator(endpoint, simulator, simulatorApp, url, outputDir, gestures = false) {
   let startedSimulator = false;
   let session;
 
@@ -237,8 +237,12 @@ async function runSimulator(endpoint, simulator, simulatorApp, url, outputDir) {
     assert.equal(session.capabilities['safari:deviceUDID']?.toUpperCase(), simulator.udid.toUpperCase());
     console.log(`Connected to Safari ${session.capabilities.browserVersion} on ${simulator.name}`);
 
-    console.log('Checking page interactions and hit targets. Native keyboard and touch gestures are outside this smoke test.');
-    await checkRouteWeather(endpoint, session.sessionId, url, { usePageInteractions: true });
+    if (gestures) {
+      await checkIphoneGestures(endpoint, session.sessionId, url, { useAppium: false });
+    } else {
+      console.log('Checking page interactions and hit targets. Native keyboard and touch gestures are outside this smoke test.');
+      await checkRouteWeather(endpoint, session.sessionId, url, { usePageInteractions: true });
+    }
     console.log(`PASS Safari ${session.capabilities.browserVersion}, ${simulator.name}, ${simulator.runtime}`);
   } catch (error) {
     console.error(`FAIL ${simulator.name} — ${error.message}`);
@@ -265,14 +269,39 @@ async function runSimulator(endpoint, simulator, simulatorApp, url, outputDir) {
   }
 }
 
-async function checkIphoneGestures(endpoint, sessionId, url) {
+async function checkIphoneGestures(endpoint, sessionId, url, { useAppium = true } = {}) {
   const driver = sessionCommands(endpoint, sessionId, true);
+  if (!useAppium) {
+    await driver.send('POST', '/timeouts', { pageLoad: 45000 });
+    await driver.send('POST', '/url', { url }, 50000);
+  }
   const currentUrl = await driver.evaluate('return window.location.href');
   assert.equal(new URL(currentUrl).origin, new URL(url).origin, 'Safari must open the route weather site');
   assert.match(new URL(currentUrl).pathname, /^\/route-planner\/?$/, 'The route planner must be loaded');
   await driver.element('[data-route-planner-map] .route-map-toolbox');
-  const webContext = await driver.send('GET', '/context');
-  assert.match(webContext, /^WEBVIEW/, 'Safari page context is required');
+  const webContext = useAppium ? await driver.send('GET', '/context') : null;
+  if (useAppium) assert.match(webContext, /^WEBVIEW/, 'Safari page context is required');
+
+  async function nativeAppiumDrag(geometry) {
+    await driver.send('POST', '/context', { name: 'NATIVE_APP' }, 25000);
+    try {
+      const view = await driver.element('**/XCUIElementTypeWebView', '-ios class chain');
+      const rect = await driver.send('GET', `/element/${view}/rect`);
+      assert.ok(rect.width > 0 && rect.height > 0, 'Safari web view must be visible');
+      const toNative = ([x, y]) => [
+        Math.round(rect.x + (x - geometry.bounds.x) * rect.width / geometry.bounds.width),
+        Math.round(rect.y + (y - geometry.bounds.y) * rect.height / geometry.bounds.height),
+      ];
+      const [fromX, fromY] = toNative(geometry.from);
+      const [toX, toY] = toNative(geometry.to);
+      await driver.send('POST', '/execute/sync', {
+        script: 'mobile: dragFromToWithVelocity',
+        args: [{ pressDuration: 0.05, holdDuration: 0.15, velocity: 650, fromX, fromY, toX, toY }],
+      }, 30000);
+    } finally {
+      await driver.send('POST', '/context', { name: webContext }, 25000);
+    }
+  }
 
   async function drag(direction) {
     const geometry = await driver.evaluate(`
@@ -311,30 +340,26 @@ async function checkIphoneGestures(endpoint, sessionId, url) {
       window.__motolifeGestureProbe?.abort();
       window.__motolifeGestureProbe = new AbortController();
       window.__motolifeGestureTouch = null;
-      addEventListener('touchstart', event => {
-        if (event.isTrusted) window.__motolifeGestureTouch = { onMap: map.contains(event.target) };
-      }, { capture: true, passive: true, signal: window.__motolifeGestureProbe.signal });
+      const options = { capture: true, passive: true, signal: window.__motolifeGestureProbe.signal };
+      const onTouch = (event) => {
+        if (event.isTrusted && (event.type === 'touchstart' || event.pointerType === 'touch')) {
+          window.__motolifeGestureTouch = { onMap: map.contains(event.target) };
+        }
+      };
+      addEventListener('touchstart', onTouch, options);
+      addEventListener('pointerdown', onTouch, options);
       return { bounds, from, to };
     `, direction);
     assert.ok(geometry, `Could not find a visible starting point for the ${direction} swipe`);
 
-    await driver.send('POST', '/context', { name: 'NATIVE_APP' }, 25000);
-    try {
-      const view = await driver.element('**/XCUIElementTypeWebView', '-ios class chain');
-      const rect = await driver.send('GET', `/element/${view}/rect`);
-      assert.ok(rect.width > 0 && rect.height > 0, 'Safari web view must be visible');
-      const toNative = ([x, y]) => [
-        Math.round(rect.x + (x - geometry.bounds.x) * rect.width / geometry.bounds.width),
-        Math.round(rect.y + (y - geometry.bounds.y) * rect.height / geometry.bounds.height),
-      ];
-      const [fromX, fromY] = toNative(geometry.from);
-      const [toX, toY] = toNative(geometry.to);
-      await driver.send('POST', '/execute/sync', {
-        script: 'mobile: dragFromToWithVelocity',
-        args: [{ pressDuration: 0.05, holdDuration: 0.15, velocity: 650, fromX, fromY, toX, toY }],
-      }, 30000);
-    } finally {
-      await driver.send('POST', '/context', { name: webContext }, 25000);
+    if (useAppium) {
+      await nativeAppiumDrag(geometry);
+    } else {
+      const move = ([x, y], duration) => ({ type: 'pointerMove', origin: 'viewport', x: Math.round(x), y: Math.round(y), duration });
+      await driver.send('POST', '/actions', { actions: [{
+        type: 'pointer', id: 'finger', parameters: { pointerType: 'touch' },
+        actions: [move(geometry.from, 0), { type: 'pointerDown', button: 0 }, move(geometry.to, 425), { type: 'pointerUp', button: 0 }],
+      }] }, 25000);
     }
     const touch = await driver.evaluate('return window.__motolifeGestureTouch');
     assert.equal(touch?.onMap, direction === 'left', `The ${direction} swipe must deliver a trusted touch to its page area`);
@@ -581,7 +606,9 @@ async function main() {
   const deviceName = process.argv[2];
   if (deviceName === '--iphone-gestures') return runAppiumGestures(process.argv[3], process.argv[4]);
   if (deviceName === '--iphone-gestures-idb') return runIdbGestures();
-  const targets = deviceName ? devices.filter(({ name }) => name === deviceName) : devices;
+  const safari18Gestures = deviceName === '--iphone-gestures-safari-18';
+  const targetName = safari18Gestures ? 'iPhone 16' : deviceName;
+  const targets = targetName ? devices.filter(({ name }) => name === targetName) : devices;
   if (!targets.length) throw new Error(`Unknown test simulator: ${deviceName}`);
   const { stdout: developerPath } = await exec('/usr/bin/xcode-select', ['--print-path'], { timeout: 10000 });
   const simulatorApp = path.join(developerPath.trim(), 'Applications', 'Simulator.app');
@@ -610,10 +637,16 @@ async function main() {
     console.log('Safari WebDriver is responding');
     console.log('Discovering available iPhone and iPad simulators');
     const stdout = await simctl(['list', 'devices', 'available', '-j'], 180000);
-    const simulators = selectSimulators(JSON.parse(stdout), targets);
+    const catalog = JSON.parse(stdout);
+    if (safari18Gestures) {
+      const runtime = 'com.apple.CoreSimulator.SimRuntime.iOS-18-5';
+      assert.ok(catalog.devices[runtime], 'The installed iOS 18.5 simulator is required');
+      catalog.devices = { [runtime]: catalog.devices[runtime] };
+    }
+    const simulators = selectSimulators(catalog, targets);
     const url = new URL('/route-planner/?site_lang=ru', process.env.MOTOLIFE_TEST_URL || 'https://motolife.ge').href;
     const outputDir = path.resolve(__dirname, '../outputs/route-weather-safari', new Date().toISOString().replace(/[:.]/g, '-'));
-    for (const simulator of simulators) await runSimulator(endpoint, simulator, simulatorApp, url, outputDir);
+    for (const simulator of simulators) await runSimulator(endpoint, simulator, simulatorApp, url, outputDir, safari18Gestures);
   } finally {
     driver.kill();
   }
