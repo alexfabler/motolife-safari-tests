@@ -282,6 +282,14 @@ async function checkIphoneGestures(endpoint, sessionId, url, { useAppium = true 
   const webContext = useAppium ? await driver.send('GET', '/context') : null;
   if (useAppium) assert.match(webContext, /^WEBVIEW/, 'Safari page context is required');
 
+  async function touchActions(from, to) {
+    const move = ([x, y], duration) => ({ type: 'pointerMove', origin: 'viewport', x: Math.round(x), y: Math.round(y), duration });
+    await driver.send('POST', '/actions', { actions: [{
+      type: 'pointer', id: 'finger', parameters: { pointerType: 'touch' },
+      actions: [move(from, 0), { type: 'pointerDown', button: 0 }, { type: 'pause', duration: 70 }, move(to, 350), { type: 'pointerUp', button: 0 }],
+    }] }, 30000);
+  }
+
   async function nativeAppiumDrag(geometry) {
     await driver.send('POST', '/context', { name: 'NATIVE_APP' }, 25000);
     try {
@@ -292,12 +300,10 @@ async function checkIphoneGestures(endpoint, sessionId, url, { useAppium = true 
         Math.round(rect.x + (x - geometry.bounds.x) * rect.width / geometry.bounds.width),
         Math.round(rect.y + (y - geometry.bounds.y) * rect.height / geometry.bounds.height),
       ];
-      const [fromX, fromY] = toNative(geometry.from);
-      const [toX, toY] = toNative(geometry.to);
-      await driver.send('POST', '/execute/sync', {
-        script: 'mobile: dragFromToWithVelocity',
-        args: [{ pressDuration: 0.05, holdDuration: 0.15, velocity: 650, fromX, fromY, toX, toY }],
-      }, 30000);
+      const from = toNative(geometry.from);
+      const to = toNative(geometry.to);
+      console.log(`XCTest touch path ${from.join(', ')} → ${to.join(', ')}`);
+      await touchActions(from, to);
     } finally {
       await driver.send('POST', '/context', { name: webContext }, 25000);
     }
@@ -355,14 +361,11 @@ async function checkIphoneGestures(endpoint, sessionId, url, { useAppium = true 
     if (useAppium) {
       await nativeAppiumDrag(geometry);
     } else {
-      const move = ([x, y], duration) => ({ type: 'pointerMove', origin: 'viewport', x: Math.round(x), y: Math.round(y), duration });
-      await driver.send('POST', '/actions', { actions: [{
-        type: 'pointer', id: 'finger', parameters: { pointerType: 'touch' },
-        actions: [move(geometry.from, 0), { type: 'pointerDown', button: 0 }, move(geometry.to, 425), { type: 'pointerUp', button: 0 }],
-      }] }, 25000);
+      await touchActions(geometry.from, geometry.to);
     }
     const touch = await driver.evaluate('return window.__motolifeGestureTouch');
-    assert.equal(touch?.onMap, direction === 'left', `The ${direction} swipe must deliver a trusted touch to its page area`);
+    const currentScroll = await driver.evaluate('return Math.round(window.scrollY)');
+    assert.equal(touch?.onMap, direction === 'left', `The ${direction} swipe must deliver a trusted touch to its page area; scroll position ${currentScroll}`);
   }
 
   const scrollY = () => driver.evaluate('return Math.round(window.scrollY)');
@@ -426,7 +429,7 @@ async function runAppiumGestures(appiumBinary, wdaApp) {
       'appium:bundleId': 'com.apple.mobilesafari',
       'appium:udid': simulator.udid,
       'appium:deviceName': simulator.name,
-      'appium:isHeadless': true,
+      'appium:isHeadless': false,
       'appium:simulatorStartupTimeout': 300000,
       'appium:usePreinstalledWDA': true,
       'appium:prebuiltWDAPath': wdaApp,
@@ -446,7 +449,12 @@ async function runAppiumGestures(appiumBinary, wdaApp) {
     }, 65000);
     await commands.send('POST', '/context', { name: context }, 40000);
     console.log(`Connected to Safari via Appium on ${simulator.name}`);
-    await checkIphoneGestures(endpoint, session.sessionId, url);
+    try {
+      await checkIphoneGestures(endpoint, session.sessionId, url);
+    } catch (error) {
+      await logSimulatorScreen(simulator.udid);
+      throw error;
+    }
   } finally {
     if (session?.sessionId) await request(endpoint, 'DELETE', `/session/${session.sessionId}`).catch(() => {});
     driver.kill();
