@@ -210,8 +210,8 @@ async function runSimulator(endpoint, simulator, simulatorApp, url, outputDir, g
   try {
     console.log(`Preparing ${simulator.name}, ${simulator.runtime}`);
     startedSimulator = simulator.state === 'Shutdown';
-    await exec('/usr/bin/open', ['-a', simulatorApp, '--args', '-CurrentDeviceUDID', simulator.udid], { timeout: 30000 });
     await simctl(['bootstatus', simulator.udid, '-b'], 300000);
+    await exec('/usr/bin/open', ['-a', simulatorApp, '--args', '-CurrentDeviceUDID', simulator.udid], { timeout: 30000 });
     console.log(`Booted ${simulator.name}`);
     await simctl(['launch', simulator.udid, 'com.apple.mobilesafari'], 90000);
     console.log(`Opened Mobile Safari on ${simulator.name}`);
