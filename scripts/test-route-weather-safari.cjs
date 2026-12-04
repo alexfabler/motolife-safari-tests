@@ -508,23 +508,32 @@ async function runIdbGestures() {
     console.log(`Starting native IDB gesture test on ${phone.name}, ${phone.runtime}`);
     const { stdout: developerPath } = await exec('/usr/bin/xcode-select', ['--print-path'], { timeout: 10000 });
     const simulatorApp = path.join(developerPath.trim(), 'Applications', 'Simulator.app');
-    await exec('/usr/bin/open', ['-a', simulatorApp, '--args', '-CurrentDeviceUDID', phone.udid], { timeout: 30000 });
     await simctl(['bootstatus', phone.udid, '-b'], 300000);
+    await exec('/usr/bin/open', ['-a', simulatorApp, '--args', '-CurrentDeviceUDID', phone.udid], { timeout: 30000 });
     await simctl(['launch', phone.udid, 'com.apple.mobilesafari'], 60000);
     await simctl(['openurl', phone.udid, `http://127.0.0.1:${server.address().port}/`], 45000);
     const initial = await waitFor('Safari to load the instrumented route planner', () => state?.mapX != null && state, 60000);
     assert.match(initial.userAgent, /iPhone.*Safari\//);
 
+    let inputScale = 1;
     async function swipe(from, to, onMap, moved) {
       const before = state;
-      const coordinates = [from, to].flatMap(([x, y]) => [Math.round(x * before.width), Math.round(y * before.height)]);
-      await exec('idb', ['ui', 'swipe', '--udid', phone.udid, ...coordinates.map(String), '--duration', '0.4'], { timeout: 35000 });
-      try {
-        return await waitFor(`native swipe at ${coordinates.join(', ')}`, () => (
-          state.touch > before.touch && state.onMap === onMap && moved(before, state) && state
-        ));
-      } catch (error) {
-        throw new Error(`${error.message}; before ${JSON.stringify(before)}; after ${JSON.stringify(state)}`, { cause: error });
+      const scales = before.touch === 0 && inputScale === 1 ? [1, 1.5] : [inputScale];
+      for (const scale of scales) {
+        const coordinates = [from, to].flatMap(([x, y]) => [Math.round(x * before.width * scale), Math.round(y * before.height * scale)]);
+        await exec('idb', ['ui', 'swipe', '--udid', phone.udid, ...coordinates.map(String), '--duration', '0.4'], { timeout: 35000 });
+        try {
+          const result = await waitFor(`native swipe at ${coordinates.join(', ')}`, () => (
+            state.touch > before.touch && state.onMap === onMap && moved(before, state) && state
+          ), 5000);
+          inputScale = scale;
+          return result;
+        } catch (error) {
+          if (scale === scales.at(-1) || state.touch !== before.touch || state.scroll !== before.scroll || state.mapX !== before.mapX) {
+            throw new Error(`${error.message}; before ${JSON.stringify(before)}; after ${JSON.stringify(state)}`, { cause: error });
+          }
+          console.log('No touch or motion at point coordinates; trying the reported IDB scaling for a Retina simulator');
+        }
       }
     }
 
